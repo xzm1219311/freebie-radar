@@ -1,0 +1,458 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+羊毛雷达站 + TG 管家机器人（合并版）
+
+功能：
+  1. 每 30 分钟轮询一批公开来源（无需登录）：
+     - node-pipeline 在用的订阅仓库（GitHub commits）
+     - FlClash / mihomo 的 GitHub releases
+     - Hax 免费 VPS 建机页（Data Center 下拉出现新机房 = 有库存信号）
+     - 小何的博客 blog.imxiaohe.com（新文章）
+  2. 新发现写入 findings.jsonl，并通过 Telegram 机器人主动推送。
+  3. 机器人命令：/start 登记推送目标，/latest 看最近发现，/status 看各源状态。
+  4. 附带产物：本地 digest.html（最近 30 天发现汇总，可有可无）。
+
+凭据（都放在脚本同目录，绝不写进代码、绝不提交仓库）：
+  - bot_token.txt : Telegram Bot Token（BotFather 给的）
+  - chat_id.txt   : 推送目标 chat id（给 bot 发 /start 后自动写入）
+  两个文件缺失时进入本地测试模式：照常扫描、写 findings.jsonl、
+  在控制台打印“本应推送的内容”，不报错退出。
+
+运行：
+  python radar_bot.py          # 常驻（Altare 面板启动命令就填这个）
+  python radar_bot.py --once   # 只跑一轮扫描就退出（本地测试用）
+
+纯 Python 标准库，无第三方依赖。
+"""
+
+import html
+import json
+import os
+import re
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+STATE_FILE = os.path.join(BASE_DIR, "state.json")
+FINDINGS_FILE = os.path.join(BASE_DIR, "findings.jsonl")
+DIGEST_FILE = os.path.join(BASE_DIR, "digest.html")
+BOT_TOKEN_FILE = os.path.join(BASE_DIR, "bot_token.txt")
+CHAT_ID_FILE = os.path.join(BASE_DIR, "chat_id.txt")
+
+SCAN_INTERVAL = 1800  # 30 分钟一轮
+HTTP_TIMEOUT = 25
+UA = "freebie-radar/1.0 (+personal watcher)"
+
+# ---------------------------------------------------------------- 监控清单
+# 订阅仓库（来自 node-pipeline 的 sources.json，去重后的 GitHub 仓库）
+REPO_WATCH = [
+    "Au1rxx/free-vpn-subscriptions",
+    "OgdenThomas/freesub",
+    "oversizexl/FreeSubsCheck",
+    "0xRadikal/Free-v2ray-Configs",
+    "wzmwayne/proxy-node",
+    "chenzhihan1751-cyber/node-sub-zixf",
+    "Barabama/FreeNodes",
+    "igareck/vpn-configs-for-russia",
+    "aneek0/goida-vpn-configs",
+]
+# 只看新版本发布的仓库
+RELEASE_WATCH = [
+    "chen08209/FlClash",
+    "MetaCubeX/mihomo",
+]
+HAX_URL = "https://hax.co.id/create-vps/"
+BLOG_URL = "https://blog.imxiaohe.com/"
+
+STATE_LOCK = threading.Lock()
+
+
+# ---------------------------------------------------------------- 基础工具
+def now_str():
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def read_text_file(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def load_state():
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {"sources": {}, "tg_offset": 0}
+
+
+def save_state(state):
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, STATE_FILE)
+
+
+def http_get(url, accept="*/*"):
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": accept})
+    with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+        return resp.read().decode("utf-8", errors="replace")
+
+
+def http_get_json(url):
+    return json.loads(http_get(url, accept="application/vnd.github+json"))
+
+
+def append_finding(finding):
+    with open(FINDINGS_FILE, "a", encoding="utf-8") as f:
+        f.write(json.dumps(finding, ensure_ascii=False) + "\n")
+
+
+def read_findings(limit=None):
+    items = []
+    try:
+        with open(FINDINGS_FILE, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    try:
+                        items.append(json.loads(line))
+                    except ValueError:
+                        pass
+    except OSError:
+        pass
+    if limit:
+        items = items[-limit:]
+    return items
+
+
+# ---------------------------------------------------------------- 扫描逻辑
+def mark(state, key, status, **fields):
+    src = state["sources"].setdefault(key, {})
+    src["last_check"] = now_str()
+    src["status"] = status
+    src.update(fields)
+
+
+def check_repo_commits(state, repo):
+    """订阅仓库有新提交 -> 发现。首次见到只记基线，不报。"""
+    key = "repo:" + repo
+    url = "https://api.github.com/repos/%s/commits?per_page=1" % repo
+    data = http_get_json(url)
+    if not data:
+        mark(state, key, "空响应")
+        return []
+    head = data[0]
+    sha = head["sha"]
+    prev = state["sources"].get(key, {}).get("sha")
+    mark(state, key, "OK", sha=sha)
+    if prev is None or prev == sha:
+        return []
+    msg = (head.get("commit", {}).get("message") or "").splitlines()[0][:80]
+    return [{
+        "ts": now_str(),
+        "source": repo,
+        "kind": "仓库更新",
+        "title": "新提交：%s" % (msg or sha[:7]),
+        "url": head.get("html_url") or ("https://github.com/" + repo),
+    }]
+
+
+def check_releases(state, repo):
+    key = "release:" + repo
+    url = "https://api.github.com/repos/%s/releases?per_page=1" % repo
+    data = http_get_json(url)
+    if not data:
+        mark(state, key, "暂无 release")
+        return []
+    rel = data[0]
+    tag = rel.get("tag_name") or ""
+    prev = state["sources"].get(key, {}).get("tag")
+    mark(state, key, "OK", tag=tag)
+    if prev is None or prev == tag:
+        return []
+    return [{
+        "ts": now_str(),
+        "source": repo,
+        "kind": "新版本",
+        "title": "%s %s" % (repo.split("/")[-1], tag),
+        "url": rel.get("html_url") or ("https://github.com/%s/releases" % repo),
+    }]
+
+
+def check_hax(state):
+    """Hax 建机页：Data Center 下拉里出现基线之外的新机房 = 疑似放库存。
+    注意：该页常有 Cloudflare 人机验证，静态抓取可能只拿到验证页，
+    此时如实标记状态、不产生发现，下一轮再试。"""
+    key = "page:hax"
+    page = http_get(HAX_URL)
+    if "<option" not in page.lower():
+        mark(state, key, "被 Cloudflare 挡住，静态抓取看不到下拉（下轮重试）")
+        return []
+    # 优先只看 Data Center 那个下拉；认不出来时退回全页 option 集合
+    dc_options = None
+    for m in re.finditer(r"<select[^>]*>(.*?)</select>", page, re.I | re.S):
+        tag = m.group(0)[:200]
+        body = m.group(1)
+        if re.search(r"data[-_ ]?center|location|dc\b", tag, re.I):
+            dc_options = set()
+            for om in re.finditer(r"<option[^>]*>(.*?)</option>", body, re.I | re.S):
+                text = re.sub(r"<[^>]+>", "", om.group(1)).strip()
+                if text and text.lower() not in ("-select-", "select", "请选择"):
+                    dc_options.add(text)
+            break
+    options = dc_options if dc_options is not None else set()
+    if dc_options is None:
+        for m in re.finditer(r"<option[^>]*>(.*?)</option>", page, re.I | re.S):
+            text = re.sub(r"<[^>]+>", "", m.group(1)).strip()
+            if text and text.lower() not in ("-select-", "select", "请选择"):
+                options.add(text)
+    prev = state["sources"].get(key, {}).get("options")
+    mark(state, key, "OK", options=sorted(options))
+    if prev is None:
+        return []
+    new_opts = sorted(set(options) - set(prev))
+    if not new_opts:
+        return []
+    return [{
+        "ts": now_str(),
+        "source": "Hax 免费 VPS",
+        "kind": "库存信号",
+        "title": "建机页出现新机房：%s" % "、".join(new_opts),
+        "url": HAX_URL,
+    }]
+
+
+BLOG_FEED = "https://blog.imxiaohe.com/feeds/posts/default?alt=json&max-results=10"
+
+
+def check_blog(state):
+    """小何博客：用 Blogger 官方 JSON feed，新文章 = 没见过的文章链接。"""
+    key = "page:blog"
+    data = http_get_json(BLOG_FEED)
+    posts = {}
+    for entry in data.get("feed", {}).get("entry", []):
+        title = (entry.get("title") or {}).get("$t", "").strip()
+        for link in entry.get("link", []):
+            if link.get("rel") == "alternate":
+                posts[link["href"]] = title[:60]
+                break
+    prev = state["sources"].get(key, {}).get("seen")
+    mark(state, key, "OK", seen=sorted(posts.keys())[-200:])
+    if prev is None:
+        return []
+    prev_set = set(prev)
+    return [{
+        "ts": now_str(),
+        "source": "小何的博客",
+        "kind": "新文章",
+        "title": posts[u],
+        "url": u,
+    } for u in sorted(posts.keys() - prev_set)]
+
+
+CHECKS = []
+for _r in REPO_WATCH:
+    CHECKS.append(("repo:" + _r, (lambda repo: lambda st: check_repo_commits(st, repo))(_r)))
+for _r in RELEASE_WATCH:
+    CHECKS.append(("release:" + _r, (lambda repo: lambda st: check_releases(st, repo))(_r)))
+CHECKS.append(("page:hax", check_hax))
+CHECKS.append(("page:blog", check_blog))
+
+
+def run_scan(state):
+    """跑一轮全部来源，返回本轮新发现列表。单个源失败不影响其他源。"""
+    new_items = []
+    for key, fn in CHECKS:
+        try:
+            items = fn(state)
+            new_items.extend(items)
+        except urllib.error.HTTPError as e:
+            with STATE_LOCK:
+                mark(state, key, "HTTP %s" % e.code)
+        except Exception as e:  # 网络抖动等，记录后继续
+            with STATE_LOCK:
+                mark(state, key, "失败：%s" % str(e)[:60])
+    for item in new_items:
+        append_finding(item)
+    return new_items
+
+
+# ---------------------------------------------------------------- digest.html
+def regenerate_digest():
+    items = read_findings()
+    cutoff = datetime.now() - timedelta(days=30)
+    recent = []
+    for it in reversed(items):
+        try:
+            t = datetime.strptime(it["ts"], "%Y-%m-%d %H:%M:%S")
+        except (ValueError, KeyError):
+            continue
+        if t >= cutoff:
+            recent.append(it)
+    rows = "\n".join(
+        '<li>[%s] <b>%s</b> · %s —— <a href="%s">%s</a></li>' % (
+            html.escape(it.get("ts", "")), html.escape(it.get("kind", "")),
+            html.escape(it.get("source", "")), html.escape(it.get("url", "")),
+            html.escape(it.get("title", "")))
+        for it in recent)
+    doc = (
+        "<!DOCTYPE html>\n<html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
+        "<title>羊毛雷达站</title></head><body>"
+        "<h1>羊毛雷达站 · 最近 30 天新发现</h1>"
+        "<p>更新时间：%s，共 %d 条</p><ul>%s</ul></body></html>"
+        % (now_str(), len(recent), rows or "<li>暂无</li>"))
+    with open(DIGEST_FILE, "w", encoding="utf-8") as f:
+        f.write(doc)
+
+
+# ---------------------------------------------------------------- TG 机器人
+BOT_TOKEN = read_text_file(BOT_TOKEN_FILE)
+TG_API = "https://api.telegram.org/bot%s/" % BOT_TOKEN if BOT_TOKEN else ""
+
+
+def tg_call(method, params, timeout=HTTP_TIMEOUT):
+    data = urllib.parse.urlencode(params).encode("utf-8")
+    req = urllib.request.Request(TG_API + method, data=data,
+                                 headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+
+def get_chat_id():
+    cid = read_text_file(CHAT_ID_FILE)
+    return cid or None
+
+
+def push_message(text):
+    """把消息推给用户；无 token 或无 chat_id 时只打印（本地测试模式）。"""
+    chat_id = get_chat_id()
+    if not BOT_TOKEN or not chat_id:
+        print("[本地测试模式] 本应推送给 %s 的内容：\n%s\n" % (chat_id or "(未登记 chat_id)", text))
+        return
+    try:
+        tg_call("sendMessage", {"chat_id": chat_id, "text": text,
+                                "disable_web_page_preview": "true"})
+    except Exception as e:
+        print("推送失败：%s" % e)
+
+
+def format_findings(items):
+    lines = ["🐑 羊毛雷达 · %d 条新发现" % len(items)]
+    for it in items:
+        lines.append("· [%s] %s：%s\n  %s" % (it["kind"], it["source"], it["title"], it["url"]))
+    return "\n".join(lines)
+
+
+def split_message(text, limit=3800):
+    chunks, cur = [], ""
+    for line in text.split("\n"):
+        if len(cur) + len(line) + 1 > limit:
+            chunks.append(cur)
+            cur = line
+        else:
+            cur = cur + "\n" + line if cur else line
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+def cmd_latest():
+    items = read_findings(limit=10)
+    if not items:
+        return "还没有任何新发现。"
+    lines = ["最近 %d 条新发现：" % len(items)]
+    for it in reversed(items):
+        lines.append("· %s [%s] %s：%s\n  %s" % (
+            it["ts"], it["kind"], it["source"], it["title"], it["url"]))
+    return "\n".join(lines)
+
+
+def cmd_status(state):
+    lines = ["各监控源状态（%s）：" % now_str()]
+    with STATE_LOCK:
+        sources = dict(state.get("sources", {}))
+    if not sources:
+        lines.append("尚未完成第一轮扫描。")
+    for key in sorted(sources):
+        s = sources[key]
+        lines.append("· %s —— %s（最后检查 %s）" % (key, s.get("status", "?"), s.get("last_check", "?")))
+    return "\n".join(lines)
+
+
+def bot_loop(state):
+    """长轮询 getUpdates，处理 /start /latest /status。"""
+    print("机器人已启动（长轮询）。")
+    while True:
+        try:
+            offset = state.get("tg_offset", 0)
+            resp = tg_call("getUpdates", {"offset": offset, "timeout": 30}, timeout=40)
+            for upd in resp.get("result", []):
+                state["tg_offset"] = upd["update_id"] + 1
+                msg = upd.get("message") or upd.get("edited_message") or {}
+                text = (msg.get("text") or "").strip()
+                chat = msg.get("chat") or {}
+                chat_id = chat.get("id")
+                if chat_id is None or not text.startswith("/"):
+                    continue
+                cmd = text.split()[0].split("@")[0].lower()
+                if cmd == "/start":
+                    with open(CHAT_ID_FILE, "w", encoding="utf-8") as f:
+                        f.write(str(chat_id))
+                    reply = ("已登记，这里就是羊毛雷达的推送目标。\n"
+                             "有新发现我会主动发过来。\n"
+                             "命令：/latest 最近发现，/status 各源状态")
+                elif cmd == "/latest":
+                    reply = cmd_latest()
+                elif cmd == "/status":
+                    reply = cmd_status(state)
+                else:
+                    reply = "可用命令：/latest 最近发现，/status 各源状态"
+                for chunk in split_message(reply):
+                    tg_call("sendMessage", {"chat_id": chat_id, "text": chunk,
+                                            "disable_web_page_preview": "true"})
+            with STATE_LOCK:
+                save_state(state)
+        except Exception as e:
+            print("机器人轮询出错：%s（5 秒后重试）" % e)
+            time.sleep(5)
+
+
+# ---------------------------------------------------------------- 主流程
+def main():
+    once = "--once" in sys.argv
+    state = load_state()
+    if BOT_TOKEN:
+        if not once:
+            t = threading.Thread(target=bot_loop, args=(state,), daemon=True)
+            t.start()
+    else:
+        print("未找到 bot_token.txt，进入本地测试模式（只扫描+打印，不推送）。")
+    if not get_chat_id():
+        print("未找到 chat_id.txt：机器人启动后，给 bot 发 /start 即可自动登记。")
+
+    while True:
+        print("[%s] 开始扫描 %d 个来源……" % (now_str(), len(CHECKS)))
+        with STATE_LOCK:
+            new_items = run_scan(state)
+            save_state(state)
+        regenerate_digest()
+        print("[%s] 扫描完成，新发现 %d 条。" % (now_str(), len(new_items)))
+        if new_items:
+            for chunk in split_message(format_findings(new_items)):
+                push_message(chunk)
+        if once:
+            break
+        time.sleep(SCAN_INTERVAL)
+
+
+if __name__ == "__main__":
+    main()

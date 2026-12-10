@@ -1,0 +1,9 @@
+# 运行时文件和凭据，绝不提交进仓库
+bot_token.txt
+chat_id.txt
+token.txt
+state.json
+findings.jsonl
+digest.html
+*.tmp
+__pycache__/
