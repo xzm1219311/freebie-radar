@@ -58,8 +58,10 @@ MAX_BYTES = 1_000_000  # 单次响应读取上限
 UA = "freebie-radar/1.0 (+personal watcher)"
 
 # ---------------------------------------------------------------- 监控清单
-# 订阅仓库（来自 node-pipeline 的 sources.json，去重后的 GitHub 仓库）
-REPO_WATCH = [
+# 内置名单只是兜底：每轮扫描前先从仓库拉 sources.json，拉不到才用这份。
+# 扩源 = 改仓库里的 sources.json 并提交，机器人下一轮自动生效，不用重传脚本。
+SOURCES_URL = "https://raw.githubusercontent.com/xzm1219311/freebie-radar/main/sources.json"
+DEFAULT_REPOS = [
     "Au1rxx/free-vpn-subscriptions",
     "OgdenThomas/freesub",
     "oversizexl/FreeSubsCheck",
@@ -69,14 +71,36 @@ REPO_WATCH = [
     "Barabama/FreeNodes",
     "igareck/vpn-configs-for-russia",
     "aneek0/goida-vpn-configs",
+    # 2026-12-10 扩源（X 帖 @hodu382759 的免费节点库清单，逐个核实当日仍在更新）
+    "Pawdroid/Free-servers",
+    "ermaozi/get_subscribe",
+    "free18/v2ray",
+    "ripaojiedian/freenode",
+    "snakem982/proxypool",
+    "zhuhaiuk/free-nodes",
+    "haiwanai/free-nodes",
+    "passionsu-su/free-nodes",
+    "sunmiao4458/free-proxy-airport",
 ]
-# 只看新版本发布的仓库
-RELEASE_WATCH = [
+DEFAULT_RELEASES = [
     "chen08209/FlClash",
     "MetaCubeX/mihomo",
 ]
 HAX_URL = "https://hax.co.id/create-vps/"
 BLOG_URL = "https://blog.imxiaohe.com/"
+
+
+def load_watchlist():
+    """拉远程 sources.json 决定本轮监控名单；任何失败都回退内置名单。"""
+    try:
+        data = http_get_json(SOURCES_URL)
+        repos = [r for r in data.get("repos", []) if isinstance(r, str) and "/" in r]
+        releases = [r for r in data.get("releases", []) if isinstance(r, str) and "/" in r]
+        if repos:
+            return repos, releases
+    except Exception as e:
+        log("远程名单拉取失败（%s），用内置名单" % str(e)[:60])
+    return list(DEFAULT_REPOS), list(DEFAULT_RELEASES)
 
 STATE_LOCK = threading.Lock()
 
@@ -159,38 +183,51 @@ def mark(state, key, status, **fields):
 
 
 def check_repo_commits(state, repo):
-    """订阅仓库有新提交 -> 发现。首次见到只记基线，不报。"""
+    """订阅仓库有新提交 -> 发现。首次见到只记基线，不报。
+    用 github.com 的 commits.atom（网页通道），不用 api.github.com：
+    未认证 API 每 IP 每小时只有 60 次，机房共享 IP 很容易被限流（403）。"""
     key = "repo:" + repo
-    url = "https://api.github.com/repos/%s/commits?per_page=1" % repo
-    data = http_get_json(url)
-    if not data:
+    feed = http_get("https://github.com/%s/commits.atom" % repo, accept="application/atom+xml")
+    m = re.search(r"<entry>(.*?)</entry>", feed, re.S)
+    if not m:
         mark(state, key, "空响应")
         return []
-    head = data[0]
-    sha = head["sha"]
+    entry = m.group(1)
+    idm = re.search(r"<id>[^<]*Commit/([0-9a-f]{40})</id>", entry)
+    linkm = re.search(r'<link[^>]*href="([^"]+)"', entry)
+    titlem = re.search(r"<title[^>]*>(.*?)</title>", entry, re.S)
+    if not idm:
+        mark(state, key, "解析失败")
+        return []
+    sha = idm.group(1)
     prev = state["sources"].get(key, {}).get("sha")
     mark(state, key, "OK", sha=sha)
     if prev is None or prev == sha:
         return []
-    msg = (head.get("commit", {}).get("message") or "").splitlines()[0][:80]
+    msg = html.unescape(titlem.group(1)).strip().splitlines()[0][:80] if titlem else ""
     return [{
         "ts": now_str(),
         "source": repo,
         "kind": "仓库更新",
         "title": "新提交：%s" % (msg or sha[:7]),
-        "url": head.get("html_url") or ("https://github.com/" + repo),
+        "url": linkm.group(1) if linkm else ("https://github.com/" + repo),
     }]
 
 
 def check_releases(state, repo):
+    """新版本发布 -> 发现。同样走 releases.atom 网页通道，避开 API 限流。"""
     key = "release:" + repo
-    url = "https://api.github.com/repos/%s/releases?per_page=1" % repo
-    data = http_get_json(url)
-    if not data:
+    feed = http_get("https://github.com/%s/releases.atom" % repo, accept="application/atom+xml")
+    m = re.search(r"<entry>(.*?)</entry>", feed, re.S)
+    if not m:
         mark(state, key, "暂无 release")
         return []
-    rel = data[0]
-    tag = rel.get("tag_name") or ""
+    entry = m.group(1)
+    linkm = re.search(r'<link[^>]*href="([^"]+)"', entry)
+    titlem = re.search(r"<title[^>]*>(.*?)</title>", entry, re.S)
+    url = linkm.group(1) if linkm else ("https://github.com/%s/releases" % repo)
+    tagm = re.search(r"/tag/(.+)$", url)
+    tag = tagm.group(1) if tagm else (html.unescape(titlem.group(1)).strip() if titlem else url)
     prev = state["sources"].get(key, {}).get("tag")
     mark(state, key, "OK", tag=tag)
     if prev is None or prev == tag:
@@ -200,7 +237,7 @@ def check_releases(state, repo):
         "source": repo,
         "kind": "新版本",
         "title": "%s %s" % (repo.split("/")[-1], tag),
-        "url": rel.get("html_url") or ("https://github.com/%s/releases" % repo),
+        "url": url,
     }]
 
 
@@ -275,13 +312,15 @@ def check_blog(state):
     } for u in sorted(posts.keys() - prev_set)]
 
 
-CHECKS = []
-for _r in REPO_WATCH:
-    CHECKS.append(("repo:" + _r, (lambda repo: lambda st: check_repo_commits(st, repo))(_r)))
-for _r in RELEASE_WATCH:
-    CHECKS.append(("release:" + _r, (lambda repo: lambda st: check_releases(st, repo))(_r)))
-CHECKS.append(("page:hax", check_hax))
-CHECKS.append(("page:blog", check_blog))
+def build_checks(repos, releases):
+    checks = []
+    for repo in repos:
+        checks.append(("repo:" + repo, (lambda r: lambda st: check_repo_commits(st, r))(repo)))
+    for repo in releases:
+        checks.append(("release:" + repo, (lambda r: lambda st: check_releases(st, r))(repo)))
+    checks.append(("page:hax", check_hax))
+    checks.append(("page:blog", check_blog))
+    return checks
 
 
 def run_one_source(state, key, fn, box):
@@ -294,12 +333,12 @@ def run_one_source(state, key, fn, box):
         box["error"] = "失败：%s" % str(e)[:60]
 
 
-def run_scan(state):
+def run_scan(state, checks):
     """跑一轮全部来源，返回本轮新发现列表。
     全部来源并行起线程，每个来源 45 秒硬截止：
     单个源挂死只跳过它，一轮总时长不超过约一个截止时间。"""
     workers = []
-    for key, fn in CHECKS:
+    for key, fn in checks:
         box = {}
         t = threading.Thread(target=run_one_source, args=(state, key, fn, box), daemon=True)
         workers.append((key, t, box))
@@ -464,8 +503,10 @@ def bot_loop(state):
 # ---------------------------------------------------------------- 主流程
 def scan_loop(state, once=False):
     while True:
-        log("[%s] 开始扫描 %d 个来源……" % (now_str(), len(CHECKS)))
-        new_items = run_scan(state)
+        repos, releases = load_watchlist()
+        checks = build_checks(repos, releases)
+        log("[%s] 开始扫描 %d 个来源……" % (now_str(), len(checks)))
+        new_items = run_scan(state, checks)
         save_state(state)
         try:
             regenerate_digest()
