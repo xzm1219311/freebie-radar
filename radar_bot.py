@@ -55,9 +55,11 @@ CHAT_ID_FILE = os.path.join(BASE_DIR, "chat_id.txt")
 
 SCAN_INTERVAL = 1800  # 30 分钟一轮
 HTTP_TIMEOUT = 15
-SOURCE_DEADLINE = 45  # 单个来源的硬截止（秒），超时跳过
+SOURCE_DEADLINE = 90  # 单个来源的硬截止（秒），超时跳过
 MAX_BYTES = 1_000_000  # 单次响应读取上限
 UA = "freebie-radar/1.0 (+personal watcher)"
+BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
 
 # ---------------------------------------------------------------- 监控清单
 # 内置名单只是兜底：每轮扫描前先从仓库拉 sources.json，拉不到才用这份。
@@ -96,14 +98,21 @@ def load_watchlist():
     """拉远程 sources.json 决定本轮监控名单和节奏配置；任何失败都回退内置默认值。
     返回 (repos, releases, cfg)。改节奏不用重传脚本：改 sources.json 里的
     scan_interval_minutes（扫描间隔分钟）和 daily_push_hour（每日汇总的北京时间点）即可。"""
-    cfg = {"scan_interval_minutes": 120, "daily_push_hour": 21}
+    cfg = {"scan_interval_minutes": 120, "daily_push_hour": 21,
+           "x_queries": ["site:x.com 免费 VPS", "site:x.com 免费节点 订阅",
+                         "site:x.com 白嫖 服务器", "site:x.com 免费 eSIM",
+                         "site:x.com 免费域名"]}
     try:
         data = http_get_json(SOURCES_URL)
         repos = [r for r in data.get("repos", []) if isinstance(r, str) and "/" in r]
         releases = [r for r in data.get("releases", []) if isinstance(r, str) and "/" in r]
-        for k in cfg:
+        for k in ("scan_interval_minutes", "daily_push_hour"):
             if isinstance(data.get(k), int) and data[k] > 0:
                 cfg[k] = data[k]
+        if isinstance(data.get("x_queries"), list):
+            qs = [q for q in data["x_queries"] if isinstance(q, str) and q]
+            if qs:
+                cfg["x_queries"] = qs
         if repos:
             return repos, releases, cfg
     except Exception as e:
@@ -150,9 +159,9 @@ def save_state(state):
         os.replace(tmp, STATE_FILE)
 
 
-def http_get(url, accept="*/*"):
+def http_get(url, accept="*/*", timeout=HTTP_TIMEOUT):
     req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": accept})
-    with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
         data = resp.read(MAX_BYTES)
     return data.decode("utf-8", errors="replace")
 
@@ -299,6 +308,105 @@ def check_hax(state):
 BLOG_FEED = "https://blog.imxiaohe.com/feeds/posts/default?alt=json&max-results=10"
 
 
+# ---------------------------------------------------------------- X 羊毛帖收集
+# X 不让未登录批量抓：时间线接口会被限流，官方搜索要登录。
+# 落地方案：DuckDuckGo 网页搜索 site:x.com 找帖子链接（免登录），
+# 再用 api.fxtwitter.com 逐条读全文（xread 同款通道），关键词过滤后入库。
+# 覆盖率受搜索引擎索引影响，会有漏检；用户也可以把帖子链接直接发给机器人收录。
+X_KEYWORDS = ["免费", "白嫖", "羊毛", "订阅", "节点", "VPS", "机场", "VPN",
+              "eSIM", "域名", "领取", "公益", "服务器", "流量", "优惠", "折扣", "送"]
+X_POST_CAP = 6  # 每轮最多读几条新帖，控制时长
+
+
+def fetch_x_post(account, pid):
+    """读一条 X 帖子全文。返回 (ok, info|错误说明)。"""
+    try:
+        data = http_get_json("https://api.fxtwitter.com/%s/status/%s" % (account, pid))
+    except Exception as e:
+        return False, "读取失败：%s" % str(e)[:60]
+    if data.get("code") != 200 or "tweet" not in data:
+        return False, "帖子不存在或已删除"
+    t = data["tweet"]
+    author = t.get("author") or {}
+    return True, {
+        "text": (t.get("text") or "").strip(),
+        "handle": author.get("screen_name") or account,
+        "name": author.get("name") or "",
+        "url": t.get("url") or ("https://x.com/%s/status/%s" % (account, pid)),
+        "likes": t.get("likes"), "views": t.get("views"),
+    }
+
+
+def ddg_x_links(query):
+    """用 DuckDuckGo 网页版搜 site:x.com，返回 [(account, post_id), ...]。"""
+    url = "https://html.duckduckgo.com/html/?q=" + urllib.parse.quote(query)
+    req = urllib.request.Request(url, headers={"User-Agent": BROWSER_UA})
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        body = resp.read(MAX_BYTES).decode("utf-8", errors="replace")
+    found, seen = [], set()
+
+    def take(account, pid):
+        if pid not in seen:
+            seen.add(pid)
+            found.append((account, pid))
+
+    for m in re.finditer(r"uddg=([^&\"]+)", body):
+        u = urllib.parse.unquote(m.group(1))
+        mm = re.search(r"(?:x|twitter)\.com/([A-Za-z0-9_]+)/status/(\d+)", u)
+        if mm:
+            take(mm.group(1), mm.group(2))
+    for account, pid in re.findall(r"(?:x|twitter)\.com/([A-Za-z0-9_]+)/status/(\d+)", body):
+        take(account, pid)
+    return found
+
+
+def x_post_to_finding(info):
+    text = re.sub(r"\s+", " ", info["text"])
+    return {
+        "ts": now_str(),
+        "source": "X · @%s" % info["handle"],
+        "kind": "羊毛帖",
+        "title": text[:70],
+        "url": info["url"],
+    }
+
+
+def check_x_search(state, queries):
+    """搜 X 上的羊毛帖：新帖子读全文，命中关键词才入库。首次只记基线。"""
+    key = "x:search"
+    prev_seen = state["sources"].get(key, {}).get("seen")
+    seen = list(prev_seen or [])
+    seen_set = set(seen)
+    candidates = []
+    for q in queries:
+        try:
+            for account, pid in ddg_x_links(q):
+                if pid not in seen_set and pid not in [c[1] for c in candidates]:
+                    candidates.append((account, pid))
+        except Exception:
+            pass  # 单个查询失败不拖垮整轮，下面统一看结果
+    findings = []
+    read_count = 0
+    for account, pid in candidates:
+        seen_set.add(pid)
+        seen.append(pid)
+        if prev_seen is None:
+            continue  # 首轮只记基线
+        if read_count >= X_POST_CAP:
+            continue
+        read_count += 1
+        ok, info = fetch_x_post(account, pid)
+        if not ok:
+            continue
+        if len(info["text"]) >= 30 and any(k in info["text"] for k in X_KEYWORDS):
+            findings.append(x_post_to_finding(info))
+    if not candidates and prev_seen is not None:
+        mark(state, key, "本轮搜索无结果（可能被搜索引擎限流，下轮重试）", seen=seen[-800:])
+    else:
+        mark(state, key, "OK", seen=seen[-800:])
+    return findings
+
+
 def check_blog(state):
     """小何博客：用 Blogger 官方 JSON feed，新文章 = 没见过的文章链接。"""
     key = "page:blog"
@@ -324,7 +432,7 @@ def check_blog(state):
     } for u in sorted(posts.keys() - prev_set)]
 
 
-def build_checks(repos, releases):
+def build_checks(repos, releases, x_queries=None):
     checks = []
     for repo in repos:
         checks.append(("repo:" + repo, (lambda r: lambda st: check_repo_commits(st, r))(repo)))
@@ -332,6 +440,8 @@ def build_checks(repos, releases):
         checks.append(("release:" + repo, (lambda r: lambda st: check_releases(st, r))(repo)))
     checks.append(("page:hax", check_hax))
     checks.append(("page:blog", check_blog))
+    if x_queries:
+        checks.append(("x:search", (lambda qs: lambda st: check_x_search(st, qs))(list(x_queries))))
     return checks
 
 
@@ -464,8 +574,8 @@ def push_message(text, keyboard=False):
         log("推送失败：%s" % e)
 
 
-KIND_ICON = {"仓库更新": "📦", "新版本": "🚀", "库存信号": "🎯", "新文章": "📰"}
-KIND_ORDER = ["库存信号", "新版本", "新文章", "仓库更新"]
+KIND_ICON = {"仓库更新": "📦", "新版本": "🚀", "库存信号": "🎯", "新文章": "📰", "羊毛帖": "📣"}
+KIND_ORDER = ["库存信号", "羊毛帖", "新版本", "新文章", "仓库更新"]
 
 
 def format_items_grouped(items, show_date=False):
@@ -570,6 +680,7 @@ HELP_TEXT = ("🐑 羊毛雷达 · 命令一览\n"
              "📊 /status —— 各监控源状态\n"
              "📡 /sources —— 当前监控名单\n"
              "❓ /help —— 本说明\n"
+             "📣 在 X 上刷到羊毛帖，把帖子链接直接发给我，我会读取整理、存进雷达。\n"
              "平时不用管：雷达每 2 小时扫一轮，每天 21:00 发日报；"
              "只有 Hax 放库存这类急信号会即时推送。")
 
@@ -589,7 +700,7 @@ def cmd_status(state):
     if not sources:
         lines.append("尚未完成第一轮扫描。")
         return "\n".join(lines)
-    groups = [("📦 订阅仓库", "repo:"), ("🚀 版本发布", "release:"), ("🌐 页面", "page:")]
+    groups = [("📦 订阅仓库", "repo:"), ("🚀 版本发布", "release:"), ("🌐 页面", "page:"), ("📣 X 羊毛帖", "x:")]
     for title, prefix in groups:
         keys = sorted(k for k in sources if k.startswith(prefix))
         if not keys:
@@ -605,13 +716,17 @@ def cmd_status(state):
 
 def cmd_sources(state):
     repos, releases, cfg = load_watchlist()
-    lines = ["📡 当前监控名单（共 %d 个源）" % (len(repos) + len(releases) + 2),
+    n_x = len(cfg.get("x_queries") or [])
+    lines = ["📡 当前监控名单（共 %d 个源）" % (len(repos) + len(releases) + 2 + (1 if n_x else 0)),
              "⏱ 扫描间隔 %d 分钟 · 每日汇总 %s:00" % (cfg["scan_interval_minutes"], cfg["daily_push_hour"]),
              "\n📦 订阅仓库 %d 个" % len(repos)]
     lines += ["  · %s" % r for r in repos]
     lines.append("\n🚀 版本发布 %d 个" % len(releases))
     lines += ["  · %s" % r for r in releases]
     lines.append("\n🌐 页面 2 个\n  · Hax 建机页（库存信号）\n  · 小何的博客（新文章）")
+    if n_x:
+        lines.append("\n📣 X 羊毛帖搜索 %d 组关键词" % n_x)
+        lines += ["  · %s" % q for q in cfg["x_queries"]]
     return "\n".join(lines)
 
 
@@ -665,6 +780,27 @@ def bot_loop(state):
                 chat_id = chat.get("id")
                 if chat_id is None or not text:
                     continue
+                # ---- 用户转发来的 X 帖子链接：读取整理后收录
+                xm = re.search(r"(?:x|twitter)\.com/([A-Za-z0-9_]+)/status/(\d+)", text)
+                if xm and not text.startswith("/"):
+                    account, pid = xm.group(1), xm.group(2)
+                    ok, info = fetch_x_post(account, pid)
+                    if ok:
+                        src = state["sources"].setdefault("x:search", {})
+                        seen_list = src.setdefault("seen", [])
+                        if pid not in seen_list:
+                            seen_list.append(pid)
+                            src["seen"] = seen_list[-800:]
+                            append_finding(x_post_to_finding(info))
+                        card = ("📣 已收录这条羊毛帖\n\n@%s（%s）\n%s\n\n%s\n"
+                                "（会出现在今晚 21:00 的日报里；发 /latest 也能看到）"
+                                % (info["handle"], info["name"],
+                                   re.sub(r"\s+", " ", info["text"])[:300], info["url"]))
+                        tg_send(chat_id, card, buttons=True, home_btn=True)
+                    else:
+                        tg_send(chat_id, "这条帖子暂时读不到：%s" % info)
+                    save_state(state)
+                    continue
                 alias = {"📋 最近发现": "/latest", "📊 各源状态": "/status",
                          "📰 今日汇总": "/digest", "📡 监控名单": "/sources"}
                 text = alias.get(text, text)
@@ -698,7 +834,7 @@ def bot_loop(state):
 def scan_loop(state, once=False):
     while True:
         repos, releases, cfg = load_watchlist()
-        checks = build_checks(repos, releases)
+        checks = build_checks(repos, releases, cfg.get("x_queries"))
         log("[%s] 开始扫描 %d 个来源……" % (now_str(), len(checks)))
         new_items = run_scan(state, checks)
         save_state(state)
