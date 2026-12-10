@@ -414,20 +414,37 @@ def tg_call(method, params, timeout=HTTP_TIMEOUT):
         return json.loads(resp.read().decode("utf-8", errors="replace"))
 
 
-def tg_send(chat_id, text, keyboard=False):
-    """发消息（JSON 方式，可带底部快捷按钮键盘）。"""
-    payload = {"chat_id": chat_id, "text": text, "disable_web_page_preview": True}
-    if keyboard:
-        payload["reply_markup"] = {
-            "keyboard": [["📋 最近发现", "📊 各源状态"],
-                         ["📰 今日汇总", "📡 监控名单"]],
-            "resize_keyboard": True,
-        }
+def tg_api_json(method, payload, timeout=HTTP_TIMEOUT):
+    """用 JSON 方式调 Bot API（按钮、菜单等复杂结构只能走 JSON）。"""
     data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(TG_API + "sendMessage", data=data,
+    req = urllib.request.Request(TG_API + method, data=data,
                                  headers={"User-Agent": UA, "Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+
+def inline_kb(home_btn=False):
+    """消息下方的内联按钮（点一下原地翻页，和成熟机器人一样）。"""
+    rows = [[{"text": "📋 最近发现", "callback_data": "latest"},
+             {"text": "📊 各源状态", "callback_data": "status"}],
+            [{"text": "📰 今日汇总", "callback_data": "digest"},
+             {"text": "📡 监控名单", "callback_data": "sources"}]]
+    if home_btn:
+        rows.append([{"text": "🔙 返回主页", "callback_data": "home"}])
+    return {"inline_keyboard": rows}
+
+
+def tg_send(chat_id, text, buttons=False, home_btn=False):
+    payload = {"chat_id": chat_id, "text": text, "disable_web_page_preview": True}
+    if buttons:
+        payload["reply_markup"] = inline_kb(home_btn=home_btn)
+    return tg_api_json("sendMessage", payload)
+
+
+def tg_edit(chat_id, msg_id, text, home_btn=True):
+    payload = {"chat_id": chat_id, "message_id": msg_id, "text": text,
+               "disable_web_page_preview": True, "reply_markup": inline_kb(home_btn=home_btn)}
+    return tg_api_json("editMessageText", payload)
 
 
 def get_chat_id():
@@ -442,7 +459,7 @@ def push_message(text, keyboard=False):
         log("[本地测试模式] 本应推送给 %s 的内容：\n%s\n" % (chat_id or "(未登记 chat_id)", text))
         return
     try:
-        tg_send(int(chat_id), text, keyboard=keyboard)
+        tg_send(int(chat_id), text, buttons=keyboard)
     except Exception as e:
         log("推送失败：%s" % e)
 
@@ -515,6 +532,38 @@ def split_message(text, limit=3800):
     return chunks
 
 
+def home_text(state):
+    """主页卡片：机器人的门面，配内联按钮翻页。"""
+    with STATE_LOCK:
+        sources = dict(state.get("sources", {}))
+    last = max((s.get("last_check", "") for s in sources.values()), default="—")
+    pending = len(collect_undigested(state))
+    bad = sum(1 for s in sources.values() if s.get("status") != "OK")
+    return ("🐑 羊毛雷达 · 主页\n"
+            "━━━━━━━━━━━━━\n"
+            "📡 监控源：%d 个（%s）\n"
+            "🕐 上次扫描：%s\n"
+            "📥 待汇总发现：%d 条\n"
+            "📰 日报：每天 21:00 自动发\n"
+            "⏱ 扫描：每 2 小时一轮\n"
+            "━━━━━━━━━━━━━\n"
+            "点下面的按钮翻页看，或直接发命令。") % (
+        len(sources), "全部正常" if bad == 0 else "%d 个异常" % bad, last, pending)
+
+
+def route_view(data, state):
+    """内联按钮点选 -> 对应页面文本（digest 返回 None，单独处理）。"""
+    if data == "latest":
+        return cmd_latest()
+    if data == "status":
+        return cmd_status(state)
+    if data == "sources":
+        return cmd_sources(state)
+    if data == "home":
+        return home_text(state)
+    return None
+
+
 HELP_TEXT = ("🐑 羊毛雷达 · 命令一览\n"
              "📋 /latest —— 最近 10 条发现\n"
              "📰 /digest —— 立刻发一份未汇总的发现合集\n"
@@ -567,51 +616,78 @@ def cmd_sources(state):
 
 
 def bot_loop(state):
-    """长轮询 getUpdates，处理 /start /latest /status。"""
+    """长轮询 getUpdates，处理命令和内联按钮点选。"""
     log("机器人已启动（长轮询）。")
+    try:
+        tg_api_json("setMyCommands", {"commands": [
+            {"command": "latest", "description": "📋 最近发现"},
+            {"command": "digest", "description": "📰 今日汇总"},
+            {"command": "status", "description": "📊 各源状态"},
+            {"command": "sources", "description": "📡 监控名单"},
+            {"command": "help", "description": "❓ 使用说明"},
+        ]})
+        log("命令菜单已注册（输入框左侧“菜单”按钮）。")
+    except Exception as e:
+        log("命令菜单注册失败：%s" % e)
     while True:
         try:
             offset = state.get("tg_offset", 0)
             resp = tg_call("getUpdates", {"offset": offset, "timeout": 20}, timeout=30)
             for upd in resp.get("result", []):
                 state["tg_offset"] = upd["update_id"] + 1
+                # ---- 内联按钮点选：原地翻页
+                cq = upd.get("callback_query")
+                if cq:
+                    try:
+                        tg_api_json("answerCallbackQuery", {"callback_query_id": cq["id"]})
+                    except Exception:
+                        pass
+                    cmsg = cq.get("message") or {}
+                    cchat = (cmsg.get("chat") or {}).get("id")
+                    cmid = cmsg.get("message_id")
+                    data = cq.get("data", "")
+                    if cchat is not None and cmid is not None:
+                        try:
+                            if data == "digest":
+                                send_digest(state, header="📰 羊毛雷达 · 今日汇总")
+                                tg_edit(cchat, cmid, home_text(state), home_btn=False)
+                            else:
+                                view = route_view(data, state)
+                                if view:
+                                    tg_edit(cchat, cmid, view, home_btn=(data != "home"))
+                        except Exception as e:
+                            log("按钮翻页失败：%s" % e)
+                    continue
+                # ---- 普通命令
                 msg = upd.get("message") or upd.get("edited_message") or {}
                 text = (msg.get("text") or "").strip()
                 chat = msg.get("chat") or {}
                 chat_id = chat.get("id")
                 if chat_id is None or not text:
                     continue
-                # 底部按钮发来的文字映射回命令
                 alias = {"📋 最近发现": "/latest", "📊 各源状态": "/status",
                          "📰 今日汇总": "/digest", "📡 监控名单": "/sources"}
                 text = alias.get(text, text)
                 if not text.startswith("/"):
                     continue
                 cmd = text.split()[0].split("@")[0].lower()
-                keyboard = False
                 if cmd == "/start":
                     with open(CHAT_ID_FILE, "w", encoding="utf-8") as f:
                         f.write(str(chat_id))
-                    reply = ("🐑 羊毛雷达已就位，这里就是推送目标。\n"
-                             "每天 21:00 发一份日报，Hax 放库存会即时通知。\n\n" + HELP_TEXT)
-                    keyboard = True
+                    tg_send(chat_id, "🐑 已登记，这里就是羊毛雷达的推送目标。\n\n" + home_text(state),
+                            buttons=True)
                 elif cmd == "/latest":
-                    reply = cmd_latest()
+                    tg_send(chat_id, cmd_latest(), buttons=True, home_btn=True)
                 elif cmd == "/status":
-                    reply = cmd_status(state)
+                    tg_send(chat_id, cmd_status(state), buttons=True, home_btn=True)
                 elif cmd == "/sources":
-                    reply = cmd_sources(state)
+                    tg_send(chat_id, cmd_sources(state), buttons=True, home_btn=True)
                 elif cmd == "/digest":
                     send_digest(state, header="📰 羊毛雷达 · 手动汇总")
-                    reply = None  # 汇总已直接推送，不再另发一条
                 elif cmd == "/help":
-                    reply = HELP_TEXT
-                    keyboard = True
+                    tg_send(chat_id, HELP_TEXT, buttons=True)
                 else:
-                    reply = HELP_TEXT
-                if reply:
-                    for chunk in split_message(reply):
-                        tg_send(chat_id, chunk, keyboard=keyboard)
+                    tg_send(chat_id, HELP_TEXT, buttons=True)
             save_state(state)
         except Exception as e:
             log("机器人轮询出错：%s（5 秒后重试）" % e)
