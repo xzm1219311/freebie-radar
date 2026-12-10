@@ -42,7 +42,9 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+
+CST = timezone(timedelta(hours=8))  # 北京时间（容器是 UTC，统一换算成 CST 给用户看）
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATE_FILE = os.path.join(BASE_DIR, "state.json")
@@ -91,16 +93,22 @@ BLOG_URL = "https://blog.imxiaohe.com/"
 
 
 def load_watchlist():
-    """拉远程 sources.json 决定本轮监控名单；任何失败都回退内置名单。"""
+    """拉远程 sources.json 决定本轮监控名单和节奏配置；任何失败都回退内置默认值。
+    返回 (repos, releases, cfg)。改节奏不用重传脚本：改 sources.json 里的
+    scan_interval_minutes（扫描间隔分钟）和 daily_push_hour（每日汇总的北京时间点）即可。"""
+    cfg = {"scan_interval_minutes": 120, "daily_push_hour": 21}
     try:
         data = http_get_json(SOURCES_URL)
         repos = [r for r in data.get("repos", []) if isinstance(r, str) and "/" in r]
         releases = [r for r in data.get("releases", []) if isinstance(r, str) and "/" in r]
+        for k in cfg:
+            if isinstance(data.get(k), int) and data[k] > 0:
+                cfg[k] = data[k]
         if repos:
-            return repos, releases
+            return repos, releases, cfg
     except Exception as e:
         log("远程名单拉取失败（%s），用内置名单" % str(e)[:60])
-    return list(DEFAULT_REPOS), list(DEFAULT_RELEASES)
+    return list(DEFAULT_REPOS), list(DEFAULT_RELEASES), cfg
 
 STATE_LOCK = threading.Lock()
 
@@ -111,7 +119,11 @@ def log(msg):
 
 # ---------------------------------------------------------------- 基础工具
 def now_str():
-    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    return datetime.now(CST).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def now_dt():
+    return datetime.now(CST)
 
 
 def read_text_file(path):
@@ -364,7 +376,7 @@ def run_scan(state, checks):
 # ---------------------------------------------------------------- digest.html
 def regenerate_digest():
     items = read_findings()
-    cutoff = datetime.now() - timedelta(days=30)
+    cutoff = now_dt().replace(tzinfo=None) - timedelta(days=30)
     recent = []
     for it in reversed(items):
         try:
@@ -402,29 +414,92 @@ def tg_call(method, params, timeout=HTTP_TIMEOUT):
         return json.loads(resp.read().decode("utf-8", errors="replace"))
 
 
+def tg_send(chat_id, text, keyboard=False):
+    """发消息（JSON 方式，可带底部快捷按钮键盘）。"""
+    payload = {"chat_id": chat_id, "text": text, "disable_web_page_preview": True}
+    if keyboard:
+        payload["reply_markup"] = {
+            "keyboard": [["📋 最近发现", "📊 各源状态"],
+                         ["📰 今日汇总", "📡 监控名单"]],
+            "resize_keyboard": True,
+        }
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(TG_API + "sendMessage", data=data,
+                                 headers={"User-Agent": UA, "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+        return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+
 def get_chat_id():
     cid = read_text_file(CHAT_ID_FILE)
     return cid or None
 
 
-def push_message(text):
+def push_message(text, keyboard=False):
     """把消息推给用户；无 token 或无 chat_id 时只打印（本地测试模式）。"""
     chat_id = get_chat_id()
     if not BOT_TOKEN or not chat_id:
         log("[本地测试模式] 本应推送给 %s 的内容：\n%s\n" % (chat_id or "(未登记 chat_id)", text))
         return
     try:
-        tg_call("sendMessage", {"chat_id": chat_id, "text": text,
-                                "disable_web_page_preview": "true"})
+        tg_send(int(chat_id), text, keyboard=keyboard)
     except Exception as e:
         log("推送失败：%s" % e)
 
 
-def format_findings(items):
-    lines = ["🐑 羊毛雷达 · %d 条新发现" % len(items)]
+KIND_ICON = {"仓库更新": "📦", "新版本": "🚀", "库存信号": "🎯", "新文章": "📰"}
+KIND_ORDER = ["库存信号", "新版本", "新文章", "仓库更新"]
+
+
+def format_items_grouped(items, show_date=False):
+    """按类型分组排版一组发现。"""
+    by_kind = {}
     for it in items:
-        lines.append("· [%s] %s：%s\n  %s" % (it["kind"], it["source"], it["title"], it["url"]))
+        by_kind.setdefault(it.get("kind", "其他"), []).append(it)
+    lines = []
+    for kind in KIND_ORDER + [k for k in by_kind if k not in KIND_ORDER]:
+        group = by_kind.get(kind)
+        if not group:
+            continue
+        lines.append("%s %s（%d）" % (KIND_ICON.get(kind, "·"), kind, len(group)))
+        for it in group:
+            when = it["ts"] if show_date else it["ts"][11:16]
+            lines.append("  %s %s：%s" % (when, it["source"], it["title"]))
+            lines.append("  %s" % it["url"])
     return "\n".join(lines)
+
+
+def format_alert(items):
+    lines = ["🐑 羊毛雷达 · %d 条新发现" % len(items), format_items_grouped(items)]
+    return "\n".join(lines)
+
+
+def collect_undigested(state):
+    """上次汇总之后积攒的发现（按时间顺序）。"""
+    cutoff = state.get("last_digest_ts", "")
+    return [it for it in read_findings() if it.get("ts", "") > cutoff]
+
+
+def send_digest(state, header=None):
+    """把积攒的发现打包成一份汇总推送，并推进汇总游标。返回条数。"""
+    items = collect_undigested(state)
+    today = now_dt().strftime("%Y-%m-%d")
+    if items:
+        shown = items[-50:]
+        extra = len(items) - len(shown)
+        title = header or ("🐑 羊毛雷达日报 · %s" % today)
+        body = format_items_grouped(shown, show_date=True)
+        if extra > 0:
+            body += "\n……另有 %d 条较早的未列出，用 /latest 看最近 10 条" % extra
+        text = "%s\n共 %d 条新发现\n\n%s" % (title, len(items), body)
+    else:
+        text = "🐑 羊毛雷达日报 · %s\n今天暂时没有新发现，雷达运行正常。" % today
+    for chunk in split_message(text):
+        push_message(chunk, keyboard=True)
+    state["last_digest_ts"] = now_str()
+    state["last_digest_date"] = today
+    save_state(state)
+    return len(items)
 
 
 def split_message(text, limit=3800):
@@ -440,26 +515,54 @@ def split_message(text, limit=3800):
     return chunks
 
 
+HELP_TEXT = ("🐑 羊毛雷达 · 命令一览\n"
+             "📋 /latest —— 最近 10 条发现\n"
+             "📰 /digest —— 立刻发一份未汇总的发现合集\n"
+             "📊 /status —— 各监控源状态\n"
+             "📡 /sources —— 当前监控名单\n"
+             "❓ /help —— 本说明\n"
+             "平时不用管：雷达每 2 小时扫一轮，每天 21:00 发日报；"
+             "只有 Hax 放库存这类急信号会即时推送。")
+
+
 def cmd_latest():
     items = read_findings(limit=10)
     if not items:
         return "还没有任何新发现。"
-    lines = ["最近 %d 条新发现：" % len(items)]
-    for it in reversed(items):
-        lines.append("· %s [%s] %s：%s\n  %s" % (
-            it["ts"], it["kind"], it["source"], it["title"], it["url"]))
-    return "\n".join(lines)
+    return "📋 最近 %d 条发现\n\n%s" % (
+        len(items), format_items_grouped(list(reversed(items)), show_date=True))
 
 
 def cmd_status(state):
-    lines = ["各监控源状态（%s）：" % now_str()]
+    lines = ["📊 各监控源状态 · %s" % now_str()]
     with STATE_LOCK:
         sources = dict(state.get("sources", {}))
     if not sources:
         lines.append("尚未完成第一轮扫描。")
-    for key in sorted(sources):
-        s = sources[key]
-        lines.append("· %s —— %s（最后检查 %s）" % (key, s.get("status", "?"), s.get("last_check", "?")))
+        return "\n".join(lines)
+    groups = [("📦 订阅仓库", "repo:"), ("🚀 版本发布", "release:"), ("🌐 页面", "page:")]
+    for title, prefix in groups:
+        keys = sorted(k for k in sources if k.startswith(prefix))
+        if not keys:
+            continue
+        lines.append("\n%s" % title)
+        for key in keys:
+            s = sources[key]
+            st = s.get("status", "?")
+            icon = "✅" if st == "OK" else ("🛡" if "Cloudflare" in st else "⚠️")
+            lines.append("%s %s —— %s" % (icon, key[len(prefix):], st))
+    return "\n".join(lines)
+
+
+def cmd_sources(state):
+    repos, releases, cfg = load_watchlist()
+    lines = ["📡 当前监控名单（共 %d 个源）" % (len(repos) + len(releases) + 2),
+             "⏱ 扫描间隔 %d 分钟 · 每日汇总 %s:00" % (cfg["scan_interval_minutes"], cfg["daily_push_hour"]),
+             "\n📦 订阅仓库 %d 个" % len(repos)]
+    lines += ["  · %s" % r for r in repos]
+    lines.append("\n🚀 版本发布 %d 个" % len(releases))
+    lines += ["  · %s" % r for r in releases]
+    lines.append("\n🌐 页面 2 个\n  · Hax 建机页（库存信号）\n  · 小何的博客（新文章）")
     return "\n".join(lines)
 
 
@@ -476,24 +579,39 @@ def bot_loop(state):
                 text = (msg.get("text") or "").strip()
                 chat = msg.get("chat") or {}
                 chat_id = chat.get("id")
-                if chat_id is None or not text.startswith("/"):
+                if chat_id is None or not text:
+                    continue
+                # 底部按钮发来的文字映射回命令
+                alias = {"📋 最近发现": "/latest", "📊 各源状态": "/status",
+                         "📰 今日汇总": "/digest", "📡 监控名单": "/sources"}
+                text = alias.get(text, text)
+                if not text.startswith("/"):
                     continue
                 cmd = text.split()[0].split("@")[0].lower()
+                keyboard = False
                 if cmd == "/start":
                     with open(CHAT_ID_FILE, "w", encoding="utf-8") as f:
                         f.write(str(chat_id))
-                    reply = ("已登记，这里就是羊毛雷达的推送目标。\n"
-                             "有新发现我会主动发过来。\n"
-                             "命令：/latest 最近发现，/status 各源状态")
+                    reply = ("🐑 羊毛雷达已就位，这里就是推送目标。\n"
+                             "每天 21:00 发一份日报，Hax 放库存会即时通知。\n\n" + HELP_TEXT)
+                    keyboard = True
                 elif cmd == "/latest":
                     reply = cmd_latest()
                 elif cmd == "/status":
                     reply = cmd_status(state)
+                elif cmd == "/sources":
+                    reply = cmd_sources(state)
+                elif cmd == "/digest":
+                    send_digest(state, header="📰 羊毛雷达 · 手动汇总")
+                    reply = None  # 汇总已直接推送，不再另发一条
+                elif cmd == "/help":
+                    reply = HELP_TEXT
+                    keyboard = True
                 else:
-                    reply = "可用命令：/latest 最近发现，/status 各源状态"
-                for chunk in split_message(reply):
-                    tg_call("sendMessage", {"chat_id": chat_id, "text": chunk,
-                                            "disable_web_page_preview": "true"})
+                    reply = HELP_TEXT
+                if reply:
+                    for chunk in split_message(reply):
+                        tg_send(chat_id, chunk, keyboard=keyboard)
             save_state(state)
         except Exception as e:
             log("机器人轮询出错：%s（5 秒后重试）" % e)
@@ -503,7 +621,7 @@ def bot_loop(state):
 # ---------------------------------------------------------------- 主流程
 def scan_loop(state, once=False):
     while True:
-        repos, releases = load_watchlist()
+        repos, releases, cfg = load_watchlist()
         checks = build_checks(repos, releases)
         log("[%s] 开始扫描 %d 个来源……" % (now_str(), len(checks)))
         new_items = run_scan(state, checks)
@@ -513,12 +631,19 @@ def scan_loop(state, once=False):
         except Exception as e:
             log("digest 生成失败：%s" % e)
         log("[%s] 扫描完成，新发现 %d 条。" % (now_str(), len(new_items)))
-        if new_items:
-            for chunk in split_message(format_findings(new_items)):
-                push_message(chunk)
+        # 即时推送只留给等不得的库存信号；其余攒进日报/手动汇总
+        alerts = [it for it in new_items if it.get("kind") == "库存信号"]
+        if alerts:
+            for chunk in split_message(format_alert(alerts)):
+                push_message(chunk, keyboard=True)
         if once:
             return
-        time.sleep(SCAN_INTERVAL)
+        # 每日汇总：到了设定时间且今天还没发过，就把攒下的发现打包推送
+        now = now_dt()
+        if now.hour >= cfg["daily_push_hour"] and state.get("last_digest_date") != now.strftime("%Y-%m-%d"):
+            log("到每日汇总时间，推送日报。")
+            send_digest(state)
+        time.sleep(cfg["scan_interval_minutes"] * 60)
 
 
 def main():
