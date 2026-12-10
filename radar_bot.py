@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-羊毛雷达站 + TG 管家机器人（合并版）
+羊毛雷达站 + TG 管家机器人（合并版 v2）
 
 功能：
   1. 每 30 分钟轮询一批公开来源（无需登录）：
@@ -12,6 +12,12 @@
   2. 新发现写入 findings.jsonl，并通过 Telegram 机器人主动推送。
   3. 机器人命令：/start 登记推送目标，/latest 看最近发现，/status 看各源状态。
   4. 附带产物：本地 digest.html（最近 30 天发现汇总，可有可无）。
+
+v2 修订（针对 2026-12-10 首轮部署实测）：
+  - 每个来源单独线程 + 45 秒硬截止：某个源慢/挂死只跳过它，不拖住整轮扫描。
+  - http_get 读上限 1 MB、超时 15 秒，防止慢速滴流把 read() 无限拖住。
+  - 全部日志 flush 输出，控制台能实时看到每个源的开始/完成/超时。
+  - 扫描在独立线程里跑，与机器人长轮询互不阻塞。
 
 凭据（都放在脚本同目录，绝不写进代码、绝不提交仓库）：
   - bot_token.txt : Telegram Bot Token（BotFather 给的）
@@ -46,7 +52,9 @@ BOT_TOKEN_FILE = os.path.join(BASE_DIR, "bot_token.txt")
 CHAT_ID_FILE = os.path.join(BASE_DIR, "chat_id.txt")
 
 SCAN_INTERVAL = 1800  # 30 分钟一轮
-HTTP_TIMEOUT = 25
+HTTP_TIMEOUT = 15
+SOURCE_DEADLINE = 45  # 单个来源的硬截止（秒），超时跳过
+MAX_BYTES = 1_000_000  # 单次响应读取上限
 UA = "freebie-radar/1.0 (+personal watcher)"
 
 # ---------------------------------------------------------------- 监控清单
@@ -73,6 +81,10 @@ BLOG_URL = "https://blog.imxiaohe.com/"
 STATE_LOCK = threading.Lock()
 
 
+def log(msg):
+    print(msg, flush=True)
+
+
 # ---------------------------------------------------------------- 基础工具
 def now_str():
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -95,16 +107,18 @@ def load_state():
 
 
 def save_state(state):
-    tmp = STATE_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(state, f, ensure_ascii=False, indent=1)
-    os.replace(tmp, STATE_FILE)
+    with STATE_LOCK:
+        tmp = STATE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, STATE_FILE)
 
 
 def http_get(url, accept="*/*"):
     req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": accept})
     with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
-        return resp.read().decode("utf-8", errors="replace")
+        data = resp.read(MAX_BYTES)
+    return data.decode("utf-8", errors="replace")
 
 
 def http_get_json(url):
@@ -136,10 +150,12 @@ def read_findings(limit=None):
 
 # ---------------------------------------------------------------- 扫描逻辑
 def mark(state, key, status, **fields):
-    src = state["sources"].setdefault(key, {})
-    src["last_check"] = now_str()
-    src["status"] = status
-    src.update(fields)
+    # 锁在 mark 内部获取：任何线程、任何调用点都安全，禁止在持锁时调用本函数
+    with STATE_LOCK:
+        src = state["sources"].setdefault(key, {})
+        src["last_check"] = now_str()
+        src["status"] = status
+        src.update(fields)
 
 
 def check_repo_commits(state, repo):
@@ -268,19 +284,39 @@ CHECKS.append(("page:hax", check_hax))
 CHECKS.append(("page:blog", check_blog))
 
 
+def run_one_source(state, key, fn, box):
+    """在工作线程里跑单个来源，结果放进 box。"""
+    try:
+        box["items"] = fn(state)
+    except urllib.error.HTTPError as e:
+        box["error"] = "HTTP %s" % e.code
+    except Exception as e:
+        box["error"] = "失败：%s" % str(e)[:60]
+
+
 def run_scan(state):
-    """跑一轮全部来源，返回本轮新发现列表。单个源失败不影响其他源。"""
-    new_items = []
+    """跑一轮全部来源，返回本轮新发现列表。
+    全部来源并行起线程，每个来源 45 秒硬截止：
+    单个源挂死只跳过它，一轮总时长不超过约一个截止时间。"""
+    workers = []
     for key, fn in CHECKS:
-        try:
-            items = fn(state)
+        box = {}
+        t = threading.Thread(target=run_one_source, args=(state, key, fn, box), daemon=True)
+        workers.append((key, t, box))
+        t.start()
+    new_items = []
+    for key, t, box in workers:
+        t.join(SOURCE_DEADLINE)
+        if t.is_alive():
+            mark(state, key, "超时（>%d 秒未响应，已跳过，下轮重试）" % SOURCE_DEADLINE)
+            log("  · %s 超时，跳过" % key)
+        elif "error" in box:
+            mark(state, key, box["error"])
+            log("  · %s %s" % (key, box["error"]))
+        else:
+            items = box.get("items") or []
             new_items.extend(items)
-        except urllib.error.HTTPError as e:
-            with STATE_LOCK:
-                mark(state, key, "HTTP %s" % e.code)
-        except Exception as e:  # 网络抖动等，记录后继续
-            with STATE_LOCK:
-                mark(state, key, "失败：%s" % str(e)[:60])
+            log("  · %s 完成，新发现 %d 条" % (key, len(items)))
     for item in new_items:
         append_finding(item)
     return new_items
@@ -336,13 +372,13 @@ def push_message(text):
     """把消息推给用户；无 token 或无 chat_id 时只打印（本地测试模式）。"""
     chat_id = get_chat_id()
     if not BOT_TOKEN or not chat_id:
-        print("[本地测试模式] 本应推送给 %s 的内容：\n%s\n" % (chat_id or "(未登记 chat_id)", text))
+        log("[本地测试模式] 本应推送给 %s 的内容：\n%s\n" % (chat_id or "(未登记 chat_id)", text))
         return
     try:
         tg_call("sendMessage", {"chat_id": chat_id, "text": text,
                                 "disable_web_page_preview": "true"})
     except Exception as e:
-        print("推送失败：%s" % e)
+        log("推送失败：%s" % e)
 
 
 def format_findings(items):
@@ -390,11 +426,11 @@ def cmd_status(state):
 
 def bot_loop(state):
     """长轮询 getUpdates，处理 /start /latest /status。"""
-    print("机器人已启动（长轮询）。")
+    log("机器人已启动（长轮询）。")
     while True:
         try:
             offset = state.get("tg_offset", 0)
-            resp = tg_call("getUpdates", {"offset": offset, "timeout": 30}, timeout=40)
+            resp = tg_call("getUpdates", {"offset": offset, "timeout": 20}, timeout=30)
             for upd in resp.get("result", []):
                 state["tg_offset"] = upd["update_id"] + 1
                 msg = upd.get("message") or upd.get("edited_message") or {}
@@ -419,14 +455,31 @@ def bot_loop(state):
                 for chunk in split_message(reply):
                     tg_call("sendMessage", {"chat_id": chat_id, "text": chunk,
                                             "disable_web_page_preview": "true"})
-            with STATE_LOCK:
-                save_state(state)
+            save_state(state)
         except Exception as e:
-            print("机器人轮询出错：%s（5 秒后重试）" % e)
+            log("机器人轮询出错：%s（5 秒后重试）" % e)
             time.sleep(5)
 
 
 # ---------------------------------------------------------------- 主流程
+def scan_loop(state, once=False):
+    while True:
+        log("[%s] 开始扫描 %d 个来源……" % (now_str(), len(CHECKS)))
+        new_items = run_scan(state)
+        save_state(state)
+        try:
+            regenerate_digest()
+        except Exception as e:
+            log("digest 生成失败：%s" % e)
+        log("[%s] 扫描完成，新发现 %d 条。" % (now_str(), len(new_items)))
+        if new_items:
+            for chunk in split_message(format_findings(new_items)):
+                push_message(chunk)
+        if once:
+            return
+        time.sleep(SCAN_INTERVAL)
+
+
 def main():
     once = "--once" in sys.argv
     state = load_state()
@@ -435,23 +488,18 @@ def main():
             t = threading.Thread(target=bot_loop, args=(state,), daemon=True)
             t.start()
     else:
-        print("未找到 bot_token.txt，进入本地测试模式（只扫描+打印，不推送）。")
+        log("未找到 bot_token.txt，进入本地测试模式（只扫描+打印，不推送）。")
     if not get_chat_id():
-        print("未找到 chat_id.txt：机器人启动后，给 bot 发 /start 即可自动登记。")
+        log("未找到 chat_id.txt：机器人启动后，给 bot 发 /start 即可自动登记。")
 
-    while True:
-        print("[%s] 开始扫描 %d 个来源……" % (now_str(), len(CHECKS)))
-        with STATE_LOCK:
-            new_items = run_scan(state)
-            save_state(state)
-        regenerate_digest()
-        print("[%s] 扫描完成，新发现 %d 条。" % (now_str(), len(new_items)))
-        if new_items:
-            for chunk in split_message(format_findings(new_items)):
-                push_message(chunk)
-        if once:
-            break
-        time.sleep(SCAN_INTERVAL)
+    if once:
+        scan_loop(state, once=True)
+    else:
+        # 扫描放独立线程，与机器人轮询互不阻塞
+        t = threading.Thread(target=scan_loop, args=(state,), daemon=True)
+        t.start()
+        while True:
+            time.sleep(3600)
 
 
 if __name__ == "__main__":
